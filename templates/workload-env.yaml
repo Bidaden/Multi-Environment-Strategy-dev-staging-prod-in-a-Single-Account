@@ -1,0 +1,169 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Parameterized Multi-Environment Workload Template (dev / staging / prod)
+  within a Single AWS Account using Parameters, Naming Conventions, Tags,
+  S3 Bucket Policy Guardrails, SSM Parameter Store, and AWS Resource Groups.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: multienv
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Short lowercase project prefix for naming and tagging.
+
+  OwnerName:
+    Type: String
+    Default: "24110150"
+    Description: Student ID or owner identifier for governance and cost tracking.
+
+  Environment:
+    Type: String
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Target deployment environment.
+
+  AppVersion:
+    Type: String
+    Default: "1.0.0"
+    Description: Initial application configuration version stored in SSM.
+
+Conditions:
+  IsProd: !Equals [!Ref Environment, prod]
+
+Resources:
+  # 1. Amazon S3 Bucket (Isolated per environment)
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-${Environment}-s3-config-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration: !If
+        - IsProd
+        - Status: Enabled
+        - !Ref "AWS::NoValue"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 2. S3 Bucket Policy (Guardrails against insecure transport and cross-env upload)
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ConfigBucket.Arn
+              - !Sub "${ConfigBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+          - Sid: DenyCrossEnvironmentPrefixUpload
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:PutObject"
+            NotResource: !Sub "${ConfigBucket.Arn}/${Environment}/*"
+
+  # 3. AWS SSM Parameter Store (Hierarchical path: /{project}/{env}/...)
+  AppVersionParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/app/version"
+      Type: String
+      Value: !Ref AppVersion
+      Description: !Sub "Application version for ${Environment} environment"
+      Tags:
+        Project: !Ref ProjectName
+        Owner: !Ref OwnerName
+        Environment: !Ref Environment
+        ManagedBy: CloudFormation
+
+  ConfigBucketParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/s3/config-bucket"
+      Type: String
+      Value: !Ref ConfigBucket
+      Description: !Sub "S3 config bucket name for ${Environment} environment"
+      Tags:
+        Project: !Ref ProjectName
+        Owner: !Ref OwnerName
+        Environment: !Ref Environment
+        ManagedBy: CloudFormation
+
+  EnvModeParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/meta/mode"
+      Type: String
+      Value: !If [IsProd, "STRICT_PROD", "STANDARD_NON_PROD"]
+      Description: !Sub "Operational mode for ${Environment} environment"
+      Tags:
+        Project: !Ref ProjectName
+        Owner: !Ref OwnerName
+        Environment: !Ref Environment
+        ManagedBy: CloudFormation
+
+  # 4. AWS Resource Groups (Auto-group resources by Project and Environment tags)
+  EnvResourceGroup:
+    Type: AWS::ResourceGroups::Group
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-rg-all"
+      Description: !Sub "Logical resource group for ${ProjectName} - ${Environment} environment"
+      ResourceQuery:
+        Type: TAG_FILTERS_1_0
+        Query:
+          ResourceTypeFilters:
+            - AWS::AllSupported
+          TagFilters:
+            - Key: Project
+              Values:
+                - !Ref ProjectName
+            - Key: Environment
+              Values:
+                - !Ref Environment
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: CloudFormation
+
+Outputs:
+  ConfigBucketName:
+    Description: S3 Bucket created for this environment
+    Value: !Ref ConfigBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-config-bucket"
+
+  AppVersionParamPath:
+    Description: SSM Parameter path storing application version
+    Value: !Ref AppVersionParameter
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-version-param"
+
+  ResourceGroupName:
+    Description: Resource Group tracking this environment
+    Value: !Ref EnvResourceGroup
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-rg-name"
