@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Shared Lambda Config Promoter for Multi-Environment Strategy
+  Shared Lambda Config Promoter and DynamoDB Audit Trail for Multi-Environment Strategy
   using existing AWS Academy Learner Lab LabRole.
   Enforces sequential promotion: dev -> staging -> prod.
 
@@ -21,8 +21,16 @@ Parameters:
     Default: LabRole
     Description: Pre-existing IAM role name in AWS Academy Learner Lab.
 
+  CodeS3Bucket:
+    Type: String
+    Description: S3 bucket holding packaged Lambda deployment zip.
+
+  CodeS3Key:
+    Type: String
+    Description: S3 object key for Lambda zip (bump filename on each code update).
+
 Resources:
-  # 1. CloudWatch Log Group (gioi han retention 7 ngay de toi uu chi phi)
+  # 1. CloudWatch Log Group (retention 7 ngay toi uu chi phi)
   PromoterLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -38,117 +46,25 @@ Resources:
         - Key: ManagedBy
           Value: CloudFormation
 
-  # 2. AWS Lambda Promoter (mirrors lambda/promoter.py, uses existing LabRole)
-  PromoterFunction:
-    Type: AWS::Lambda::Function
-    DependsOn: PromoterLogGroup
+  # 2. Amazon DynamoDB Audit Table (Module 5 - append-only, On-Demand)
+  AuditTable:
+    Type: AWS::DynamoDB::Table
     Properties:
-      FunctionName: !Sub "${ProjectName}-shared-lambda-promoter"
-      Description: !Sub "Config promoter dev-staging-prod for ${ProjectName}"
-      Runtime: python3.12
-      Handler: index.lambda_handler
-      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}"
-      Timeout: 30
-      MemorySize: 128
-      Environment:
-        Variables:
-          PROJECT_NAME: !Ref ProjectName
-      Code:
-        ZipFile: |
-          import json
-          import os
-          from datetime import datetime, timezone
-          import boto3
-          from botocore.exceptions import ClientError
-
-          s3 = boto3.client("s3")
-          ssm = boto3.client("ssm")
-
-          PROJECT_NAME = os.environ.get("PROJECT_NAME", "multienv")
-          ALLOWED = {("dev", "staging"), ("staging", "prod")}
-
-
-          def _resp(code, body):
-              print(json.dumps(body, ensure_ascii=False))
-              return {"statusCode": code, "body": json.dumps(body, ensure_ascii=False)}
-
-
-          def _param(name):
-              return ssm.get_parameter(Name=name)["Parameter"]["Value"]
-
-
-          def lambda_handler(event, context):
-              src = str(event.get("source_env", "")).strip().lower()
-              dst = str(event.get("target_env", "")).strip().lower()
-              cfg = str(event.get("config_file", "config.txt")).strip().lstrip("/")
-              dry = bool(event.get("dry_run", False))
-
-              if not src or not dst:
-                  return _resp(400, {"status": "REJECTED", "reason": "Missing source_env or target_env"})
-
-              if (src, dst) not in ALLOWED:
-                  return _resp(403, {
-                      "status": "BLOCKED_BY_GUARDRAIL",
-                      "source_env": src,
-                      "target_env": dst,
-                      "reason": f"{src}->{dst} denied; allowed: dev->staging, staging->prod",
-                  })
-
-              if "/" in cfg or ".." in cfg or not cfg:
-                  return _resp(400, {"status": "REJECTED", "reason": "Invalid config_file name"})
-
-              try:
-                  sb = _param(f"/{PROJECT_NAME}/{src}/s3/config-bucket")
-                  db = _param(f"/{PROJECT_NAME}/{dst}/s3/config-bucket")
-                  ver = _param(f"/{PROJECT_NAME}/{src}/app/version")
-                  mode = _param(f"/{PROJECT_NAME}/{dst}/meta/mode")
-                  sk, dk = f"{src}/{cfg}", f"{dst}/{cfg}"
-
-                  res = {
-                      "status": "DRY_RUN_OK" if dry else "PROMOTED",
-                      "project": PROJECT_NAME,
-                      "source_env": src,
-                      "target_env": dst,
-                      "target_mode": mode,
-                      "promoted_version": ver,
-                      "source_s3": f"s3://{sb}/{sk}",
-                      "target_s3": f"s3://{db}/{dk}",
-                      "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                      "request_id": getattr(context, "aws_request_id", "local"),
-                  }
-
-                  if dry:
-                      return _resp(200, res)
-
-                  s3.copy_object(
-                      Bucket=db,
-                      Key=dk,
-                      CopySource={"Bucket": sb, "Key": sk},
-                      MetadataDirective="COPY",
-                  )
-                  s3.put_object(
-                      Bucket=db,
-                      Key=f"{dst}/promotion-audit.json",
-                      Body=json.dumps(res, indent=2).encode("utf-8"),
-                      ContentType="application/json",
-                  )
-                  ssm.put_parameter(
-                      Name=f"/{PROJECT_NAME}/{dst}/app/version",
-                      Value=ver,
-                      Type="String",
-                      Overwrite=True,
-                  )
-                  return _resp(200, res)
-
-              except ClientError as exc:
-                  err = exc.response.get("Error", {})
-                  return _resp(500, {
-                      "status": "ERROR",
-                      "error_code": err.get("Code", "Unknown"),
-                      "reason": err.get("Message", str(exc)),
-                      "source_env": src,
-                      "target_env": dst,
-                  })
+      TableName: !Sub "${ProjectName}-shared-ddb-audit"
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: false
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: target_env
+          AttributeType: S
+        - AttributeName: audit_sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: target_env
+          KeyType: HASH
+        - AttributeName: audit_sk
+          KeyType: RANGE
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -159,7 +75,36 @@ Resources:
         - Key: ManagedBy
           Value: CloudFormation
 
-  # 3. Resource Group cho nhom tai nguyen shared
+  # 3. AWS Lambda Promoter (deployed from S3 zip, uses existing LabRole)
+  PromoterFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: PromoterLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-shared-lambda-promoter"
+      Description: !Sub "Config promoter dev-staging-prod with DynamoDB audit for ${ProjectName}"
+      Runtime: python3.12
+      Handler: promoter.lambda_handler
+      Role: !Sub "arn:aws:iam::${AWS::AccountId}:role/${LabRoleName}"
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          PROJECT_NAME: !Ref ProjectName
+          AUDIT_TABLE_NAME: !Ref AuditTable
+      Code:
+        S3Bucket: !Ref CodeS3Bucket
+        S3Key: !Ref CodeS3Key
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Owner
+          Value: !Ref OwnerName
+        - Key: Environment
+          Value: shared
+        - Key: ManagedBy
+          Value: CloudFormation
+
+  # 4. Resource Group cho nhom tai nguyen shared (AWS::AllSupported tu gom ca AuditTable)
   SharedResourceGroup:
     Type: AWS::ResourceGroups::Group
     Properties:
@@ -205,6 +150,12 @@ Outputs:
     Value: !Ref PromoterLogGroup
     Export:
       Name: !Sub "${ProjectName}-shared-promoter-log-group"
+
+  AuditTableName:
+    Description: DynamoDB table storing immutable promotion audit logs
+    Value: !Ref AuditTable
+    Export:
+      Name: !Sub "${ProjectName}-shared-audit-table"
 
   SharedResourceGroupName:
     Description: Resource Group tracking shared resources
